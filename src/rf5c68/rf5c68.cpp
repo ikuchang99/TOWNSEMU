@@ -14,6 +14,9 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 << LICENSE */
 #include <iostream>
 #include <cstring>
+#include <cstdlib>
+#include <cmath>
+#include <string>
 #include "rf5c68.h"
 #include "cpputil.h"
 
@@ -46,6 +49,81 @@ static inline int Gain(int a,int b)
 		return c;
 	}
 }
+
+// Output stage of the PCM (local change, 2026-12-17).
+// - Linear interpolation is done at the right phase (it used to start over from 0 at every chip sample), and
+//   the phase is carried over the boundaries of 20ms blocks.
+// - The low-pass filter removes the images above 20833/2 Hz.  The real machine has an analog filter (about 4KHz) after the DAC.
+// TSUGARU_PCMLPF=off: No filter, hw: 1-pole 4KHz, number: Cutoff (Hz) of 6th-order Butterworth.  Default: 9500.
+// There is only one RF5C68 in the VM.  Kept in this file so that no other file needs to be re-compiled.
+class PCMOutputStage
+{
+public:
+	int Lcur=0,Rcur=0;
+	bool pending=false;
+	int nSection=0;
+	bool onePole=false;
+	double a1p=0.0,b[3][3],a[3][2],z[2][3][2];
+
+	PCMOutputStage()
+	{
+		std::memset(z,0,sizeof(z));
+	}
+	void Setup(double rate)
+	{
+		static bool first=true;
+		if(true!=first)
+		{
+			return;
+		}
+		first=false;
+		const double PI=3.14159265358979;
+		const char *env=std::getenv("TSUGARU_PCMLPF");
+		std::string opt=(nullptr!=env ? env : "");
+		if("off"==opt)
+		{
+			return;
+		}
+		if("hw"==opt)
+		{
+			onePole=true;
+			a1p=1.0-std::exp(-2.0*PI*4000.0/rate);
+			return;
+		}
+		double fc=std::atof(opt.c_str());
+		if(fc<1000.0 || rate*0.45<fc)
+		{
+			fc=9500.0;
+		}
+		nSection=3;
+		for(int i=0; i<3; ++i)
+		{
+			double w=2.0*PI*fc/rate,alpha=std::sin(w)*std::cos(PI*(2*i+1)/12.0),c=std::cos(w);
+			b[i][0]=(1.0-c)/2.0/(1.0+alpha);
+			b[i][1]=b[i][0]*2.0;
+			b[i][2]=b[i][0];
+			a[i][0]=-2.0*c/(1.0+alpha);
+			a[i][1]=(1.0-alpha)/(1.0+alpha);
+		}
+	}
+	int Filter(int side,double x)
+	{
+		if(true==onePole)
+		{
+			z[side][0][0]+=a1p*(x-z[side][0][0]);
+			x=z[side][0][0];
+		}
+		for(int i=0; i<nSection; ++i)
+		{
+			double y=b[i][0]*x+z[side][i][0];
+			z[side][i][0]=b[i][1]*x-a[i][0]*y+z[side][i][1];
+			z[side][i][1]=b[i][2]*x-a[i][1]*y;
+			x=y;
+		}
+		return static_cast<int>(std::lrint(x));
+	}
+};
+static PCMOutputStage outStage;
 
 // Linear interpolation
 static inline int lerp_int(int start, int end, float t)
@@ -348,6 +426,37 @@ unsigned int RF5C68::AddWaveForNumSamples(unsigned char waveBuf[],unsigned int n
 
 	unsigned int nFilled=0;
 	auto wavePtr=waveBuf;
+
+	outStage.Setup(outSamplingRate);
+	auto Drain=[&](void) // Make output samples between the previous and current chip samples.
+	{
+		while(0<=state.timeBalance && nFilled<numSamples)
+		{
+			float time=1.0f-static_cast<float>(state.timeBalance)/static_cast<float>(outSamplingRate);
+			WordOp_Add(wavePtr  ,outStage.Filter(0,lerp_int(state.Lout_prev,outStage.Lcur,time)));
+			WordOp_Add(wavePtr+2,outStage.Filter(1,lerp_int(state.Rout_prev,outStage.Rcur,time)));
+			state.timeBalance-=SAMPLING_RATE;
+			wavePtr+=4;
+			++nFilled;
+
+			if(regSchedPtr<regWriteSched.size())
+			{
+				VMTime+=1000000000/outSamplingRate;
+			}
+		}
+		outStage.pending=(0<=state.timeBalance);
+		if(true!=outStage.pending)
+		{
+			state.timeBalance+=outSamplingRate;
+			state.Lout_prev=outStage.Lcur;
+			state.Rout_prev=outStage.Rcur;
+		}
+	};
+	if(true==outStage.pending)
+	{
+		Drain();
+	}
+
 	while(nFilled<numSamples && 0<numPlayingCh)
 	{
 		while(regSchedPtr<regWriteSched.size())
@@ -471,29 +580,19 @@ unsigned int RF5C68::AddWaveForNumSamples(unsigned char waveBuf[],unsigned int n
 			;
 		}
 
-		float time = 0;
-		float time_add = static_cast<float>(SAMPLING_RATE) / state.timeBalance;
-
-		while(0<=state.timeBalance && nFilled<numSamples)
+		outStage.Lcur=Lout;
+		outStage.Rcur=Rout;
+		Drain();
+	}
+	if(nFilled<numSamples) // Nothing is playing: let the filter settle.
+	{
+		outStage.Lcur=0;
+		outStage.Rcur=0;
+		for(auto n=nFilled; n<numSamples; ++n, wavePtr+=4)
 		{
-			//WordOp_Add(wavePtr  ,Lout);
-			//WordOp_Add(wavePtr+2,Rout);
-			WordOp_Add(wavePtr  ,lerp_int(state.Lout_prev,Lout,time));
-			WordOp_Add(wavePtr+2,lerp_int(state.Rout_prev,Rout,time));
-			time+=time_add;
-			state.timeBalance-=SAMPLING_RATE;
-			wavePtr+=4;
-			++nFilled;
-
-			if(regSchedPtr<regWriteSched.size())
-			{
-				VMTime+=1000000000/outSamplingRate;
-			}
+			WordOp_Add(wavePtr  ,outStage.Filter(0,0.0));
+			WordOp_Add(wavePtr+2,outStage.Filter(1,0.0));
 		}
-		state.timeBalance+=outSamplingRate;
-
-		state.Lout_prev=Lout;
-		state.Rout_prev=Rout;
 	}
 
 	for(unsigned int chNum=0; chNum<NUM_CHANNELS; ++chNum)
