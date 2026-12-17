@@ -237,7 +237,7 @@ INSTALL					ENDP
 
 MSG_INTRO				DB		"TSUGARU HOST-VM File Sharing Driver TGDRV",0Dh,0Ah
 						DB		"By CaptainYS  http://www.ysflight.com",0Dh,0Ah
-						DB		"Version 20231115B",0Dh,0Ah,0,'$'
+						DB		"Version 20231115B-Custom",0Dh,0Ah,0,'$'
 MSG_ALREADY_INSTALLED	DB		"TGDRV has already beein installed.",0Dh,0Ah,0,'$'
 MSG_INSTALLED			DB		"TGDRV has been installed.",0Dh,0Ah,0,'$'
 MSG_NOT_INSTALLED		DB		"TGDRV has not been installed.",0Dh,0Ah,0,'$'
